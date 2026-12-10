@@ -20,8 +20,8 @@ const localStorageMock = (() => {
     setItem: (k: string, v: string) => { store[k] = v; },
     removeItem: (k: string) => { delete store[k]; },
     clear: () => { store = {}; },
-    length: 0,
-    key: (_index: number) => null,
+    get length() { return Object.keys(store).length; },
+    key: (index: number) => Object.keys(store)[index] ?? null,
   };
 })();
 Object.defineProperty(window, 'localStorage', { value: localStorageMock, writable: true });

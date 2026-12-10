@@ -95,7 +95,7 @@ Supported provider IDs are `gemini`, `openai`, `grok`, `anthropic`, `ollama`, an
 
 `src-tauri/src/main.rs` maintains an in-process `PTY_SESSIONS` map keyed by frontend-generated session IDs. It supports two connection kinds:
 
-- `pty_connect`: remote SSH. It uses `ssh2` normally; on Windows, key-path authentication is delegated to the system `ssh` command in a portable PTY for key compatibility.
+- `pty_connect`: remote SSH. It uses `ssh2` normally; on Windows, key-path authentication is delegated to the system `ssh` command in a portable PTY for key compatibility (before any libssh2 handshake). If the libssh2 handshake fails (e.g. Windows' WinCNG-backed libssh2 cannot do the curve25519/ML-KEM key exchange that OpenSSH 9.x/10.x servers require), it falls back to the system `ssh` client and types the saved password at its prompt. Auth/host-key failures are emitted as `pty-disconnect` with `fatal: true`, which stops frontend auto-reconnect.
 - `pty_connect_local`: starts `cmd.exe` on Windows or `$SHELL` (falling back to `/bin/sh`) on Unix in a `portable-pty` session, with the app's current working directory as its starting directory.
 
 The native-to-webview events are:
@@ -103,7 +103,7 @@ The native-to-webview events are:
 | Event | Payload fields | Meaning |
 | --- | --- | --- |
 | `pty-output` | `session_id`, `data` | Terminal bytes converted lossily to text. |
-| `pty-disconnect` | `session_id`, `error` | Session/process ended or an I/O error occurred. |
+| `pty-disconnect` | `session_id`, `error`, optional `fatal` | Session/process ended or an I/O error occurred. `fatal: true` means retrying cannot help (no auto-reconnect). |
 
 Frontend Tauri command calls use camelCase argument keys as below. Rust deserializes the nested parameter structs with their existing snake_case fields.
 
@@ -116,6 +116,7 @@ Frontend Tauri command calls use camelCase argument keys as below. Rust deserial
 | `pty_check_connection` | Native command exists; it is not currently used by the React UI. |
 | `save_ssh_key_to_file`, `read_ssh_key_file`, `delete_ssh_key_file` | Save/read/remove managed SSH-key files. |
 | `init_secure_storage`, `has_master_password`, `set_master_password`, `unlock_database`, `is_database_unlocked` | Secure-store lifecycle. |
+| `get_app_info`, `check_for_update`, `install_update`, `backup_user_data`, `get_local_storage_backup`, `open_release_page` | Updater (`src-tauri/src/updater.rs`), used by `components/UpdateNotifier.tsx` and `App.tsx`. |
 | `store_credential`, `get_credential`, `delete_credential` | Encrypted credential CRUD. These are not currently called by the React application. |
 
 When adding a native command, update both `tauri::generate_handler!` and the frontend invocation/mocks/tests as applicable. PTY changes need special care: a terminal is connected to its session by the event payload's `session_id`, and cleanup occurs in both frontend effects and native session removal.
@@ -128,11 +129,15 @@ Managed SSH-key files are written as `<executable directory>/ssh_keys/<key-id>.k
 
 Important current limitation: the secure-store implementation is not wired into the frontend's saved server, SSH-key, or provider settings state. Those values—including server passwords, SSH-key content/passphrases, and AI API keys—are presently serialized in the webview's `localStorage`. Do not state or assume that all credentials in the UI are encrypted at rest until that integration is implemented.
 
+## Updates
+
+`UpdateNotifier` checks GitHub Releases (`codejq/nebulaterm-ai`, latest stable) 5 seconds after startup and every 6 hours; About → "Check for updates" runs a manual check. On Windows, "Update now" calls `install_update`, which (1) copies `data/`, `ssh_keys/` and a snapshot of the `nebula_*` localStorage keys to `<app local data dir>/backups/<timestamp>-v<version>/` (last 10 kept; the update aborts if the backup fails), (2) downloads the `-setup.exe` asset to the temp folder and verifies its SHA-256 against the release digest, and (3) starts it via ShellExecute with `/P /R /D=<directory of the running exe>`, so the update lands in the current install directory, passive mode skips the uninstall-first page, and user data is never touched. Dev builds (running from `target/`) and non-Windows platforms only open the release page. On startup, if `nebula_servers` is missing from localStorage, `App` restores servers/keys/settings from the newest backup snapshot.
+
 ## Configuration, bundles, and releases
 
-- `src-tauri/tauri.conf.json` defines product name `NebulaTerm-AI`, identifier `com.nebulaterm.ai`, and version `1.0.24`. The default window is 1200×800 and allows resizing.
+- `src-tauri/tauri.conf.json` defines product name `NebulaTerm-AI`, identifier `com.nebulaterm.ai`, and version `1.0.25`. The default window is 1200×800 and allows resizing.
 - Bundling targets are DEB, RPM, AppImage, MSI, NSIS, and DMG. The Windows NSIS installer uses `src-tauri/nsis/installer.nsi`.
-- `package.json`, Cargo, and Tauri configuration are aligned at version `1.0.24`; bump them together for a release.
+- `package.json`, Cargo, and Tauri configuration are aligned at version `1.0.25`; bump them together for a release.
 - `.github/workflows/release.yml` runs on `v*` tags, creates a GitHub release, builds on macOS, Ubuntu 22.04, and Windows, then uploads platform bundles. The workflow currently deletes `package-lock.json` before `npm install`, so it is not a lockfile-reproducible install.
 - Tauri's CSP is explicitly `null`; browser-side network calls are therefore not restricted by a configured CSP.
 

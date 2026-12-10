@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod secure_storage;
+mod updater;
 
 use ssh2::{Session, Channel};
 use std::collections::HashMap;
@@ -73,21 +74,43 @@ struct PtyResizeParams {
     rows: u32,
 }
 
-// Native SSH Connection (uses system ssh command)
-async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow) -> Result<String, String> {
-    let key_path = params.ssh_key_path.as_ref().unwrap();
+/// How the system `ssh` client should authenticate.
+enum NativeAuth {
+    /// Private key file (`ssh -i <path>`), no interactive prompts.
+    KeyFile(String),
+    /// Password typed automatically when OpenSSH shows its password prompt.
+    Password(String),
+}
 
-    // Build SSH command
-    let cmd_args = vec![
+/// True when the output tail ends with an OpenSSH password / keyboard-interactive prompt,
+/// e.g. "a@host's password: " or "Password: ".
+fn is_password_prompt(tail: &str) -> bool {
+    let t = tail.trim_end().to_lowercase();
+    t.ends_with("password:")
+}
+
+/// Whether a usable OpenSSH client is on PATH (ships with Windows 10+, macOS and most Linux).
+fn system_ssh_available() -> bool {
+    let mut cmd = std::process::Command::new("ssh");
+    cmd.arg("-V")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.status().map(|s| s.success()).unwrap_or(false)
+}
+
+/// Build the argument list for the system `ssh` client.
+fn native_ssh_args(params: &ConnectionParams, auth: &NativeAuth) -> Vec<String> {
+    let mut args = vec![
         format!("{}@{}", params.username, params.host),
         "-p".to_string(),
         params.port.to_string(),
-        "-i".to_string(),
-        key_path.clone(),
-        "-o".to_string(),
-        "StrictHostKeyChecking=no".to_string(),
-        "-o".to_string(),
-        "BatchMode=yes".to_string(),
         "-o".to_string(),
         "ServerAliveInterval=30".to_string(),
         "-o".to_string(),
@@ -95,6 +118,42 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
         "-o".to_string(),
         "TCPKeepAlive=yes".to_string(),
     ];
+    match auth {
+        NativeAuth::KeyFile(key_path) => {
+            args.extend([
+                "-i".to_string(),
+                key_path.clone(),
+                "-o".to_string(),
+                "StrictHostKeyChecking=no".to_string(),
+                "-o".to_string(),
+                "BatchMode=yes".to_string(),
+            ]);
+        }
+        NativeAuth::Password(_) => {
+            args.extend([
+                "-o".to_string(),
+                "StrictHostKeyChecking=accept-new".to_string(),
+                "-o".to_string(),
+                "PreferredAuthentications=password,keyboard-interactive".to_string(),
+                "-o".to_string(),
+                "PubkeyAuthentication=no".to_string(),
+                "-o".to_string(),
+                "NumberOfPasswordPrompts=1".to_string(),
+            ]);
+        }
+    }
+    args
+}
+
+// Native SSH Connection (uses system ssh command). Used for key files on Windows and as a
+// fallback whenever libssh2 cannot negotiate with the server (e.g. OpenSSH 10 servers that
+// only offer curve25519 / ML-KEM key exchange, which the Windows libssh2 build lacks).
+async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow, auth: NativeAuth) -> Result<String, String> {
+    let cmd_args = native_ssh_args(&params, &auth);
+    let mut pending_password = match auth {
+        NativeAuth::Password(p) => Some(p),
+        NativeAuth::KeyFile(_) => None,
+    };
 
     // Create PTY
     let pty_system = portable_pty::native_pty_system();
@@ -110,6 +169,7 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
     for arg in cmd_args {
         cmd.arg(arg);
     }
+    cmd.env("TERM", "xterm-256color");
 
     let child = pty_pair
         .slave
@@ -138,9 +198,26 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
     let session_id_clone = params.session_id.clone();
     let window_clone = window.clone();
     let pty_session_clone = pty_session.clone();
+    let writer_for_auth = writer_arc.clone();
+    let username = params.username.clone();
     thread::spawn(move || {
         let mut buf = [0u8; 8192];
         let mut reader = reader;
+        // Recent output, used to detect the password prompt even if it arrives in pieces.
+        let mut prompt_tail = String::new();
+        // Set when ssh reports a failure that retrying cannot fix (wrong password, changed host key).
+        let mut fatal_error: Option<String> = None;
+        let emit_disconnect = |fatal_error: &Option<String>, fallback: String| {
+            let (error, fatal) = match fatal_error {
+                Some(msg) => (msg.clone(), true),
+                None => (fallback, false),
+            };
+            let _ = window_clone.emit("pty-disconnect", serde_json::json!({
+                "session_id": session_id_clone,
+                "error": error,
+                "fatal": fatal
+            }));
+        };
         loop {
             // Check if child process has exited
             {
@@ -148,10 +225,7 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
                 if let PtySessionType::NativeSsh { child, .. } = &mut session.session_type {
                     if let Ok(Some(_exit_status)) = child.try_wait() {
                         // Child process exited - emit disconnect
-                        let _ = window_clone.emit("pty-disconnect", serde_json::json!({
-                            "session_id": session_id_clone,
-                            "error": "Connection closed by remote host"
-                        }));
+                        emit_disconnect(&fatal_error, "Connection closed by remote host".to_string());
                         break;
                     }
                 }
@@ -159,7 +233,48 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
 
             match reader.read(&mut buf) {
                 Ok(n) if n > 0 => {
-                    let data = String::from_utf8_lossy(&buf[0..n]).to_string();
+                    let mut data = String::from_utf8_lossy(&buf[0..n]).to_string();
+
+                    // Answer the password prompt automatically (once) and hide the prompt line.
+                    if pending_password.is_some() {
+                        prompt_tail.push_str(&data);
+                        if prompt_tail.len() > 512 {
+                            let cut = prompt_tail.len() - 512;
+                            let cut = (cut..prompt_tail.len()).find(|i| prompt_tail.is_char_boundary(*i)).unwrap_or(0);
+                            prompt_tail.drain(..cut);
+                        }
+                        if is_password_prompt(&prompt_tail) {
+                            if let Some(password) = pending_password.take() {
+                                let mut w = writer_for_auth.lock();
+                                let _ = w.write_all(password.as_bytes());
+                                let _ = w.write_all(b"\r");
+                                let _ = w.flush();
+                            }
+                            prompt_tail.clear();
+                            // Drop the prompt text from what the user sees.
+                            data = match data.rfind(|c| c == '\n') {
+                                Some(idx) => data[..=idx].to_string(),
+                                None => String::new(),
+                            };
+                            if data.is_empty() {
+                                continue;
+                            }
+                        }
+                    }
+
+                    if fatal_error.is_none() {
+                        if data.contains("Permission denied") {
+                            fatal_error = Some(format!(
+                                "Authentication failed for user '{}'. Check the username and password.",
+                                username
+                            ));
+                        } else if data.contains("Host key verification failed")
+                            || data.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
+                            fatal_error = Some(
+                                "Host key verification failed: the server's host key changed. Remove the old entry from ~/.ssh/known_hosts if this is expected.".to_string()
+                            );
+                        }
+                    }
 
                     // Check if output contains SSH disconnect messages (be more lenient with pattern)
                     if data.contains("closed by remote host") ||
@@ -172,10 +287,7 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
                         }));
                         // Give time for the output to be displayed, then emit disconnect
                         thread::sleep(Duration::from_millis(100));
-                        let _ = window_clone.emit("pty-disconnect", serde_json::json!({
-                            "session_id": session_id_clone,
-                            "error": "Connection closed by remote host"
-                        }));
+                        emit_disconnect(&fatal_error, "Connection closed by remote host".to_string());
                         println!("[DEBUG] Disconnect event emitted after detecting close message");
                         break;
                     }
@@ -187,10 +299,7 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
                 },
                 Ok(_) => {
                     // EOF - SSH process terminated or connection closed
-                    let _ = window_clone.emit("pty-disconnect", serde_json::json!({
-                        "session_id": session_id_clone,
-                        "error": "Connection closed by remote host"
-                    }));
+                    emit_disconnect(&fatal_error, "Connection closed by remote host".to_string());
                     break;
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -198,10 +307,7 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
                     continue;
                 },
                 Err(e) => {
-                    let _ = window_clone.emit("pty-disconnect", serde_json::json!({
-                        "session_id": session_id_clone,
-                        "error": format!("Connection lost: {}", e)
-                    }));
+                    emit_disconnect(&fatal_error, format!("Connection lost: {}", e));
                     break;
                 }
             }
@@ -213,6 +319,18 @@ async fn connect_with_native_ssh(params: ConnectionParams, window: WebviewWindow
 
 #[tauri::command]
 async fn pty_connect(params: ConnectionParams, window: WebviewWindow) -> Result<String, String> {
+    // On Windows, key files go straight to the system ssh client for better key compatibility.
+    // This must happen before the libssh2 handshake, which can fail on modern servers.
+    #[cfg(windows)]
+    {
+        if let Some(key_path) = params.ssh_key_path.clone() {
+            if !Path::new(&key_path).exists() {
+                return Err(format!("SSH key file not found: {}", key_path));
+            }
+            return connect_with_native_ssh(params, window, NativeAuth::KeyFile(key_path)).await;
+        }
+    }
+
     let tcp = TcpStream::connect(format!("{}:{}", params.host, params.port))
         .map_err(|e| format!("Failed to connect to {}:{} - {}", params.host, params.port, e))?;
 
@@ -220,22 +338,31 @@ async fn pty_connect(params: ConnectionParams, window: WebviewWindow) -> Result<
         .map_err(|e| format!("Failed to create SSH session: {}", e))?;
 
     sess.set_tcp_stream(tcp);
-    sess.handshake()
-        .map_err(|e| format!("SSH handshake failed: {}", e))?;
+    if let Err(e) = sess.handshake() {
+        // libssh2 could not negotiate (typically "Unable to exchange encryption keys" against
+        // OpenSSH 9.x/10.x servers that only allow curve25519 / ML-KEM). The system OpenSSH
+        // client supports these, so fall back to it.
+        let handshake_err = format!("SSH handshake failed: {}", e);
+        if !system_ssh_available() {
+            return Err(format!(
+                "{}\nThe server requires newer encryption than the built-in SSH engine supports, \
+                and no system OpenSSH client was found. Install the Windows \"OpenSSH Client\" optional feature.",
+                handshake_err
+            ));
+        }
+        println!("[DEBUG] {} - falling back to system ssh client", handshake_err);
+        let auth = if let Some(key_path) = params.ssh_key_path.clone() {
+            NativeAuth::KeyFile(key_path)
+        } else if let Some(password) = params.password.clone() {
+            NativeAuth::Password(password)
+        } else {
+            return Err("No authentication method provided. Please configure a password or SSH key.".to_string());
+        };
+        return connect_with_native_ssh(params, window, auth).await;
+    }
 
     // Set keepalive to prevent connection timeout (send keepalive every 60 seconds)
     sess.set_keepalive(true, 60);
-
-    // Check if we should use native SSH (for ED25519 keys or Windows)
-    #[cfg(windows)]
-    let use_native_ssh = params.ssh_key_path.is_some();
-    #[cfg(not(windows))]
-    let use_native_ssh = false;
-
-    if use_native_ssh && params.ssh_key_path.is_some() {
-        // Use native SSH command for better key compatibility
-        return connect_with_native_ssh(params, window).await;
-    }
 
     // Authentication - Try key file path first, then key content, then password
     if let Some(ref key_path) = params.ssh_key_path {
@@ -1085,6 +1212,45 @@ mod tests {
         assert_eq!(p.rows, 24u16);
     }
 
+    fn params(password: Option<&str>) -> ConnectionParams {
+        ConnectionParams {
+            session_id: "s".into(),
+            host: "192.168.100.117".into(),
+            port: 22,
+            username: "a".into(),
+            password: password.map(String::from),
+            ssh_key_path: None,
+            ssh_key_content: None,
+            ssh_key_passphrase: None,
+        }
+    }
+
+    #[test]
+    fn test_detects_openssh_password_prompts() {
+        assert!(is_password_prompt("a@192.168.100.117's password: "));
+        assert!(is_password_prompt("\x1b]0;ssh.exe\x07Password:"));
+        assert!(!is_password_prompt("Welcome to Ubuntu\r\na@qb-ub:~$ "));
+        assert!(!is_password_prompt("Permission denied, please try again."));
+    }
+
+    #[test]
+    fn test_native_ssh_password_args_disable_keys_and_prompt_once() {
+        let args = native_ssh_args(&params(Some("pw")), &NativeAuth::Password("pw".into())).join(" ");
+        assert!(args.starts_with("a@192.168.100.117 -p 22"));
+        assert!(args.contains("PubkeyAuthentication=no"));
+        assert!(args.contains("NumberOfPasswordPrompts=1"));
+        assert!(!args.contains("BatchMode=yes"));
+        // The password itself must never appear on the command line.
+        assert!(!args.contains(" pw"));
+    }
+
+    #[test]
+    fn test_native_ssh_key_args_use_batch_mode() {
+        let args = native_ssh_args(&params(None), &NativeAuth::KeyFile("C:/k.key".into())).join(" ");
+        assert!(args.contains("-i C:/k.key"));
+        assert!(args.contains("BatchMode=yes"));
+    }
+
     // 7. StoreCredentialParams deserializes with all optional fields
     #[test]
     fn test_store_credential_params_deserializes() {
@@ -1127,7 +1293,13 @@ fn main() {
             is_database_unlocked,
             store_credential,
             get_credential,
-            delete_credential
+            delete_credential,
+            updater::get_app_info,
+            updater::check_for_update,
+            updater::install_update,
+            updater::backup_user_data,
+            updater::get_local_storage_backup,
+            updater::open_release_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

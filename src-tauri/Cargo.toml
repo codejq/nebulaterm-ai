@@ -1,6 +1,6 @@
 [package]
 name = "nebulaterm-ai"
-version = "1.0.24"
+version = "1.0.25"
 description = "NebulaTerm AI"
 authors = ["you"]
 edition = "2021"
@@ -26,6 +26,8 @@ base64 = "0.21"
 rand = "0.8"
 portable-pty = "0.8"
 tempfile = "3.8"
+ureq = { version = "2", features = ["json"] }
+sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.58", features = [
@@ -36,6 +38,8 @@ windows = { version = "0.58", features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]

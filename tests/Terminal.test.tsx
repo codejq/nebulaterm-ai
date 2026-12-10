@@ -1320,4 +1320,40 @@ describe('Terminal - additional coverage', () => {
 
     await waitFor(() => expect(screen.getByText('ERROR')).toBeInTheDocument());
   });
+
+  // Fatal disconnects (wrong password, changed host key) must not start auto-reconnect.
+  it('does not auto-reconnect after a fatal disconnect', async () => {
+    let connectedSessionId: string | null = null;
+    (invoke as any).mockImplementation((cmd: string, args: any) => {
+      if (cmd === 'pty_connect') {
+        connectedSessionId = args.params.session_id;
+        return Promise.resolve('ok');
+      }
+      return Promise.resolve(undefined);
+    });
+    const handlers: Record<string, (event: any) => void> = {};
+    (listen as any).mockImplementation((name: string, handler: (event: any) => void) => {
+      handlers[name] = handler;
+      return Promise.resolve(vi.fn());
+    });
+
+    render(<Terminal server={makeServer()} sshKeys={noKeys} settings={makeSettings()} />);
+
+    await waitFor(() => {
+      expect(connectedSessionId).not.toBeNull();
+      expect(handlers['pty-disconnect']).toBeDefined();
+    });
+
+    act(() => {
+      handlers['pty-disconnect']({
+        payload: { session_id: connectedSessionId, error: 'Authentication failed', fatal: true },
+      });
+    });
+
+    const lines = lastXTermInstance.writeln.mock.calls.map((c: any[]) => String(c[0])).join('\n');
+    expect(lines).toContain('Authentication failed');
+    expect(lines).toContain('Fix the server settings');
+    expect(lines).not.toContain('Automatic recovery');
+    expect(lines).not.toContain('Reconnecting in');
+  });
 });

@@ -1,11 +1,12 @@
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import ServerList from './components/ServerList';
 import Terminal from './components/Terminal';
 import SettingsModal from './components/SettingsModal';
 import AboutModal from './components/AboutModal';
 import UnlockPrompt from './components/UnlockPrompt';
 import TabBar from './components/TabBar';
+import UpdateNotifier from './components/UpdateNotifier';
 import { Server, SSHKey, AppSettings, Session } from './types';
 import { Terminal as TerminalIcon } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
@@ -41,6 +42,10 @@ function App() {
   const handleUnlock = () => {
     setIsDbLocked(false);
   };
+  // Whether the webview had saved servers when the app started. Captured before the
+  // persistence effects below write defaults, so a wiped storage can be detected.
+  const hadSavedDataRef = useRef(localStorage.getItem('nebula_servers') !== null);
+
   // --- Data Initialization ---
   const [servers, setServers] = useState<Server[]>(() => {
     const saved = localStorage.getItem('nebula_servers');
@@ -92,6 +97,27 @@ function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
   const [isAboutOpen, setIsAboutOpen] = useState(false);
+  const [updateCheckToken, setUpdateCheckToken] = useState(0);
+
+  // If the saved data is missing (e.g. the webview storage was cleared), restore it from
+  // the backup that is taken before every update instead of starting from scratch.
+  useEffect(() => {
+    if (hadSavedDataRef.current) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const snapshot = await invoke<string | null>('get_local_storage_backup');
+        if (cancelled || !snapshot) return;
+        const data = JSON.parse(snapshot) as Record<string, string>;
+        if (data.nebula_servers) setServers(JSON.parse(data.nebula_servers));
+        if (data.nebula_ssh_keys) setSshKeys(JSON.parse(data.nebula_ssh_keys));
+        if (data.nebula_settings) setAppSettings(JSON.parse(data.nebula_settings));
+      } catch (error) {
+        console.error('Failed to restore saved data from backup:', error);
+      }
+    })();
+    return () => { cancelled = true; };
+  }, []);
 
   // Persistence
   useEffect(() => { localStorage.setItem('nebula_servers', JSON.stringify(servers)); }, [servers]);
@@ -246,7 +272,13 @@ function App() {
       <AboutModal
         isOpen={isAboutOpen}
         onClose={() => setIsAboutOpen(false)}
+        onCheckForUpdates={() => {
+          setIsAboutOpen(false);
+          setUpdateCheckToken((n) => n + 1);
+        }}
       />
+
+      <UpdateNotifier manualCheckToken={updateCheckToken} />
     </div>
   );
 }

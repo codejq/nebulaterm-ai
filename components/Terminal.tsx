@@ -239,6 +239,19 @@ const Terminal: React.FC<TerminalProps> = ({ server, sshKeys, settings }) => {
         setStatus(ConnectionStatus.DISCONNECTED);
         setSessionId(null);
         isConnectingRef.current = false;
+        if (payload.fatal) {
+          // Retrying cannot fix this (e.g. wrong password or changed host key).
+          if (reconnectTimeoutRef.current) {
+            clearTimeout(reconnectTimeoutRef.current);
+            reconnectTimeoutRef.current = null;
+          }
+          autoReconnectAttemptsRef.current = 0;
+          if (xtermRef.current) {
+            xtermRef.current.writeln(`\r\n\x1b[31m✗ ${payload.error}\x1b[0m`);
+            xtermRef.current.writeln(`\x1b[33mFix the server settings, then use Reconnect.\x1b[0m`);
+          }
+          return;
+        }
         if (xtermRef.current) {
           xtermRef.current.writeln(`\r\n\x1b[31m✗ ${payload.error}\x1b[0m`);
           xtermRef.current.writeln(`\x1b[33m⚠ Connection lost. Automatic recovery is starting.\x1b[0m`);
